@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Euphoria Walker – Fred playroom</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #15181d; font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace; color: #cfd6e0; }
+  #panel { position: fixed; top: 8px; left: 8px; width: 168px; background: rgba(10,12,16,.6); border-radius: 6px; padding: 5px 7px; }
+  #panel.hidden, #body.hidden { display: none; }
+  #bar { display: flex; align-items: baseline; gap: 6px; }
+  #sub { color: #8a93a2; font-size: 10px; flex: 1; white-space: nowrap; }
+  button { background: #262b34; color: #cfd6e0; border: 1px solid #3a414d; border-radius: 3px; padding: 1px 6px; cursor: pointer; font: inherit; }
+  button:hover { background: #343b47; }
+  #body { margin-top: 4px; } .row { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 3px; align-items: center; }
+  #hud { white-space: pre; }
+  details { margin-top: 4px; color: #8a93a2; } summary { cursor: pointer; }
+  canvas#neurons { display: block; margin-top: 4px; background: #0d0f13; border-radius: 3px; }
+  #hint { position: fixed; left: 8px; bottom: 6px; color: #6d7686; font-size: 10px; pointer-events: none; }
+  #flash { position: fixed; bottom: 22px; left: 8px; background: rgba(10,12,16,.75); padding: 3px 8px; border-radius: 4px; opacity: 0; transition: opacity .3s; pointer-events: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+  "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+} }
+</script>
+</head>
+<body>
+<div id="panel">
+  <div id="bar"><b id="title">Gen 0</b><span id="sub"></span><button id="fold" title="fold">–</button></div>
+  <div id="body">
+    <div id="hud">Loading Fred…</div>
+    <div class="row" id="speed"><button data-s="1">1x</button><button data-s="4">4x</button><button data-s="16">16x</button><button data-s="50">50x</button></div>
+    <div class="row" id="modes"><button data-m="play">play</button><button data-m="walk">walk</button><button data-m="balance">balance</button></div>
+    <div id="playui" style="display:none"></div>
+    <div class="row"><button id="shove" title="G">shove</button><input id="shoveJ" type="range" min="10" max="150" value="50" style="width:64px"><span id="shoveL">50</span>Ns</div>
+    <div class="row"><button id="save">save</button><button id="load">load</button><button id="resume" style="display:none" title="load the autosave from last generation">resume</button><button id="restart">reset</button></div>
+    <details><summary>log / neurons</summary><div id="log"></div><canvas id="neurons" width="200" height="50"></canvas></details>
+  </div>
+</div>
+<input type="file" id="file" accept=".json,application/json" hidden>
+<div id="hint"></div>
+<div id="flash"></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>
