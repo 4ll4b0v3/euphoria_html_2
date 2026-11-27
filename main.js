@@ -773,17 +773,64 @@ function syncPlay() {                     // per frame: prop meshes, drag line, 
 }
 
 // ---------- getting back up ----------
-// Like GTA V: once the ragdoll has come to rest, the physics hands over to a get-up animation. Here the animation is procedural: the whole
-// body is blended from its lying pose, through a crouch, to the standing pose (turning to face forward again), then the balance
-// controller takes over again.
-const GU = { wait: 1.0, up: 1.9 };
-const _gq = new Q(), _gv = new V(), _gy = new Q();
-const ease = (x) => x * x * (3 - 2 * x);
+// Like GTA V: once the ragdoll has come to rest, the physics hands over to a canned get-up animation, then back to the balance controller.
+// Here the animation is procedural: keyframes of joint angles + body orientation are played through forward kinematics, and the body is
+// dropped onto the floor every frame so whatever is lowest (hands, knees, toes, back) is what carries him.
+//   face down:  lying -> hands under shoulders -> push-up -> knees tucked under -> crouch -> stand
+//   face up:    roll over onto his front first, then the same
+const GU = { wait: 1.0, intro: 0.45, roll: 0.9, up: 3.1 };
+const _Y = new V(0, 1, 0), _X = new V(1, 0, 0), _Z = new V(0, 0, 1);
+const wrapA = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const rootQ = (psi, th, tau) => new Q().setFromAxisAngle(_Y, psi).multiply(new Q().setFromAxisAngle(_X, th)).multiply(new Q().setFromAxisAngle(_Y, tau));
+// joint angles per key: [pitch, roll] for each joint family (left/right mirror: roll sign flips for the right side)
+const J0 = () => ({ torso: [0, 0], head: [0, 0], uarm: [0, 0], farm: [0, 0], thigh: [0, 0], calf: [0, 0], foot: [0, 0] });
+const mk = (o) => Object.assign(J0(), o);
+const GU_KEYS = [   // [time fraction of the prone part, body pitch, joints]
+  [0.00, 1.50, mk({ head: [-0.3, 0], uarm: [0.3, 0.2], farm: [-0.2, 0], foot: [0.4, 0] })],
+  [0.14, 1.50, mk({ head: [-0.3, 0], uarm: [-1.45, 0.1], farm: [-1.3, 0], foot: [0.4, 0] })],                       // hands planted by the shoulders
+  [0.30, 1.25, mk({ head: [-0.3, 0], uarm: [-1.45, 0.1], farm: [0, 0], torso: [-0.15, 0], foot: [0.4, 0] })],       // push-up
+  [0.52, 1.00, mk({ head: [-0.2, 0], uarm: [-1.45, 0.1], thigh: [-1.4, 0.05], calf: [2.3, 0], foot: [0.5, 0], torso: [0.1, 0] })],   // knees pulled under
+  [0.76, 0.55, mk({ head: [-0.2, 0], uarm: [-0.7, 0.1], farm: [-0.5, 0], thigh: [-1.45, 0.05], calf: [2.35, 0], foot: [0.35, 0], torso: [0.4, 0] })], // crouch
+  [1.00, 0.00, mk({ uarm: [0, 0], farm: [-0.25, 0], calf: [0.12, 0], torso: [0.1, 0] })],                            // stand
+];
+const ease2 = (u) => 0.45 * u + 0.55 * u * u * (3 - 2 * u);
+const _fq = new Q(), _fv = new V();
+function fkPose(ch, rq, x, z, ang) {          // joint-space pose -> world pose of every segment, standing on whatever is lowest
+  const out = {}, segs = ch.segs, e = new THREE.Euler();
+  const root = segs.pelvis; out.pelvis = { p: new V(x, 0, z), q: rq.clone().multiply(root.restQ) };
+  for (const sg of Object.values(segs)) {
+    if (sg === root) continue;
+    const P = out[sg.par.k], con = ch.cons.find((c) => c.bodyB === sg.body);
+    const fam = sg.k.replace(/[LR]$/, ''), a = ang[fam] || [0, 0], sd = sg.k.endsWith('R') ? -1 : 1;
+    const qd = new Q().setFromEuler(e.set(a[0], 0, a[1] * sd, 'XYZ'));
+    const q = P.q.clone().multiply(sg.par.restInv).multiply(qd).multiply(sg.restQ);
+    const pa = new V(con.pivotA.x, con.pivotA.y, con.pivotA.z).applyQuaternion(P.q), pb = new V(con.pivotB.x, con.pivotB.y, con.pivotB.z).applyQuaternion(q);
+    out[sg.k] = { p: P.p.clone().add(pa).sub(pb), q };
+  }
+  let lo = 1e9;
+  for (const sg of Object.values(segs)) {
+    const h = sg.body.shapes[0].halfExtents, o = out[sg.k];
+    for (let i = 0; i < 8; i++) { _fv.set(i & 1 ? h.x : -h.x, i & 2 ? h.y : -h.y, i & 4 ? h.z : -h.z).applyQuaternion(o.q); lo = Math.min(lo, o.p.y + _fv.y); }
+  }
+  for (const k in out) out[k].p.y += 0.01 - lo;
+  return out;
+}
+function guAt(g, k) {                         // keyframe interpolation at animation phase k (0..1) of the prone part
+  let i = 0; while (i < GU_KEYS.length - 2 && k > GU_KEYS[i + 1][0]) i++;
+  const A = GU_KEYS[i], B = GU_KEYS[i + 1], u = ease2(Math.max(0, Math.min(1, (k - A[0]) / (B[0] - A[0]))));
+  const th = A[1] + (B[1] - A[1]) * u, ang = {};
+  for (const f in A[2]) ang[f] = [A[2][f][0] + (B[2][f][0] - A[2][f][0]) * u, A[2][f][1] + (B[2][f][1] - A[2][f][1]) * u];
+  const kp = (k - 0.52) / 0.48, psi = g.psiP * (1 - ease2(Math.max(0, Math.min(1, kp))));     // turns to face forward while rising from the crouch
+  return { th, ang, psi };
+}
 function startGetUp(ch) {
   const pb = ch.segs.pelvis.body;
   qp.set(pb.quaternion.x, pb.quaternion.y, pb.quaternion.z, pb.quaternion.w).multiply(ch.segs.pelvis.restInv);
-  // the balance controller works in world axes (he always faces +Z), so he stands up facing +Z
-  ch.gu = { t0: t, yaw: 0, px: pb.position.x, pz: pb.position.z,
+  const up = new V(0, 1, 0).applyQuaternion(qp), fw = new V(0, 0, 1).applyQuaternion(qp);
+  const supine = fw.y > 0;                     // chest up
+  let hx = up.x, hz = up.z; if (Math.hypot(hx, hz) < 0.1) { hx = supine ? -fw.x : fw.x; hz = supine ? -fw.z : fw.z; }   // which way the head points
+  const psiS = supine ? Math.atan2(-hx, -hz) : Math.atan2(hx, hz);
+  ch.gu = { t0: t, supine, px: pb.position.x, pz: pb.position.z, psiS, psiP: supine ? wrapA(psiS + Math.PI) : psiS,
     from: Object.values(ch.segs).map((s) => ({ p: new V(s.body.position.x, s.body.position.y, s.body.position.z), q: new Q(s.body.quaternion.x, s.body.quaternion.y, s.body.quaternion.z, s.body.quaternion.w) })) };
   ch.dead = false; ch.rx = null; ch.str = 0.5; ch.sw = null;
 }
@@ -795,20 +842,28 @@ function getupTick(ch) {
     if (ch.still > GU.wait) startGetUp(ch);
     return;
   }
-  const g = ch.gu, k = Math.min(1, (t - g.t0) / GU.up), e = ease(k);
-  const yq = _gy.setFromAxisAngle(_gv.set(0, 1, 0), g.yaw), p0 = ch.segs.pelvis.rc;
-  const crouch = Math.sin(Math.PI * k) * 0.12;            // dips a little on the way up (pushing off the floor)
-  Object.values(ch.segs).forEach((s, i) => {
-    const f = g.from[i], bd = s.body;
-    _gv.set(s.rc.x - p0.x, s.rc.y + 0.01 - crouch * (s.rc.y > 0.5 ? 1 : 0), s.rc.z - p0.z).applyQuaternion(yq);
-    _gv.x += g.px; _gv.z += g.pz;
-    _gq.set(s.restQ.x, s.restQ.y, s.restQ.z, s.restQ.w); _gq.premultiply(yq);
-    const q = f.q.clone().slerp(_gq, e), pp = f.p.clone().lerp(_gv, e);
-    bd.position.set(pp.x, pp.y, pp.z); bd.quaternion.set(q.x, q.y, q.z, q.w);
-    bd.velocity.setZero(); bd.angularVelocity.setZero();
+  const g = ch.gu, tt = t - g.t0, tR = g.supine ? GU.roll : 0, T = GU.intro + tR + GU.up;
+  if (tt >= T) { ch.gu = null; ch.str = 1; ch.still = 0; ch.ay = undefined; ch.sw = null; ch.stepCool = 0; for (const j of ch.joints) { j.ax = 0; j.az = 0; } return; }
+  let pose, blend = 0;
+  const k0 = guAt(g, 0), first = (tt < GU.intro);
+  const L = (g.supine ? tt - GU.intro : tt - GU.intro) ;
+  if (g.supine && tt < GU.intro + tR) {            // roll onto the front: twist about the long axis, arms already reaching under
+    const u = first ? 0 : ease2((tt - GU.intro) / tR), a0 = mk({ head: [-0.3, 0], uarm: [0.3, 0.2], farm: [-0.2, 0], foot: [0.4, 0] }), a1 = k0.ang, ang = {};
+    for (const f in a0) ang[f] = [a0[f][0] + (a1[f][0] - a0[f][0]) * u, a0[f][1] + (a1[f][1] - a0[f][1]) * u];
+    const q = rootQ(g.psiS, -1.5, Math.PI * u);
+    pose = fkPose(ch, q, g.px, g.pz, ang);
+    if (first) pose = fkPose(ch, rootQ(g.psiS, -1.5, 0), g.px, g.pz, a0);
+  } else {
+    const k = Math.max(0, (tt - GU.intro - tR) / GU.up), s = guAt(g, k);
+    pose = fkPose(ch, rootQ(s.psi, s.th, 0), g.px, g.pz, s.ang);
+  }
+  if (first) blend = 1 - ease2(tt / GU.intro);     // settle from wherever he came to rest into the first pose
+  Object.values(ch.segs).forEach((sg, i) => {
+    const f = g.from[i], tg = pose[sg.k], bd = sg.body;
+    const q = blend > 0 ? f.q.clone().slerp(tg.q, 1 - blend) : tg.q, p = blend > 0 ? f.p.clone().lerp(tg.p, 1 - blend) : tg.p;
+    bd.position.set(p.x, p.y, p.z); bd.quaternion.set(q.x, q.y, q.z, q.w); bd.velocity.setZero(); bd.angularVelocity.setZero();
   });
-  ch.str = 0.5 + 0.5 * e;
-  if (k >= 1) { ch.gu = null; ch.str = 1; ch.still = 0; ch.ay = undefined; ch.sw = null; ch.stepCool = 0; for (const j of ch.joints) { j.ax = 0; j.az = 0; } }
+  ch.str = 0.5 + 0.5 * Math.min(1, tt / T);
 }
 function reviveAndGetUp(ch) { if (ch.gu) return; if (ch.hp <= 0) ch.hp = 60; ch.dead = true; ch.rx = null; ch.still = GU.wait; }
 
