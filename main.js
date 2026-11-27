@@ -17,9 +17,9 @@ const FLIP_FACING = false;                          // set true if Fred walks ba
 // playroom: Fred's standing brain = the built-in reflexes only (zero net weights). Defaults 1.2 / 0.5 for genes 9 / 11 fall over in ~2 s.
 const PLAY_GENES = { 9: 3, 11: 1 };
 // recovery stepping: T step time, lift foot clearance, gain / pred scale the landing spot (pred: how much of the capture point's growth
-// during the step to plan for), margin shrinks the base of support, cool pause between steps, sep min distance between feet,
+// during the step to plan for; lag: extra time between 'start step' and touchdown), margin shrinks the base of support, cool pause between steps, sep min distance between feet,
 // W0 sqrt(g / COM height), maxReach longest step from the hip
-const STEP = { T: 0.26, lift: 0.08, gain: 1, pred: 0.8, margin: 0.03, cool: 0.1, sep: 0.15, W0: 3.2, maxReach: 0.8, lean: 0.1, on: true };   // lean: standing lean (rad) that puts his weight mid-foot
+const STEP = { T: 0.26, lift: 0.08, gain: 0.8, pred: 0.3, lag: 0, margin: 0.03, cool: 0.1, sep: 0.15, W0: 3.2, maxReach: 0.8, lean: 0.1, kF: 1, kL: 1, on: true };   // lean: standing lean (rad) that puts his weight mid-foot
 const G_GROUND = 1, G_FRED = 2, G_PROP = 4;         // collision groups
 
 const V = THREE.Vector3, Q = THREE.Quaternion, M4 = THREE.Matrix4;
@@ -212,7 +212,7 @@ function resetChar(ch, brain, dx = 0) {
   ch.dead = false; ch.fit = ch.d = ch.dx = ch.upT = 0;
   ch.sk = ch.sv = 0; ch.sumJ = ch.maxJ = 0; ch.shoveT = ch.shoveJ = 0; ch.gaitAmp = ch.ph = 0;
   ch.x0 = ch.segs.pelvis.rc.x + dx; ch.z0 = ch.segs.pelvis.rc.z;
-  ch.hp = 100; ch.rx = null; ch.str = 1; ch.sw = null; ch.stepCool = 0; ch.ay = undefined;   // playroom state
+  ch.hp = 100; ch.rx = null; ch.str = 1; ch.sw = null; ch.stepCool = 0; ch.ay = undefined; ch.eF = 0; ch.eL = 0;   // playroom state
 }
 
 const MV = new M4(), W = new M4(), INV = new M4(), ONE = new V(1, 1, 1), _q = new Q(), _p = new V(), _s = new V();
@@ -283,19 +283,20 @@ function think(ch, t) {
   }
   if (mode === 'play') {      // stand; reactions and recovery steps instead of the walking gait
     ramp = 0; ph = 0; rxTick(ch, pb, Math.hypot(ux, uz));
-    if (STEP.on && (!ch.rx || ch.rx.step)) stepPlan(ch, t); else ch.sw = null;
+    if (STEP.on && (!ch.rx || ch.rx.step) && !ch.gu) stepPlan(ch, t); else ch.sw = null;
   }
-  const uzr = mode === 'play' ? uz - STEP.lean : uz;     // lean error the reflexes act on
+  const uzr = ch.gu ? 0 : mode === 'play' ? uz - STEP.lean + STEP.kF * ch.eF : uz;     // lean / roll error the reflexes act on; in the playroom it also counts where the capture point is relative to his feet
+  const uxr = ch.gu ? 0 : mode === 'play' ? ux + STEP.kL * ch.eL : ux;
   const ang = (o, r) => (o >= 0 ? o * r[1] : -o * r[0]);
   const netg = t >= SETTLE ? NETGAIN : 0;
   const lim = (v, r) => Math.min(r[1], Math.max(r[0], v));
   for (const j of ch.joints) {
     const k = j.s.k, isL = k.endsWith('L'), nm = k.replace(/[LR]$/, ''), f = ph + (isL ? 0 : Math.PI);
     let bx = 0, bz = 0;                     // built-in gait + balance reflexes
-    if (nm === 'thigh') { bx = -ramp * G[1] * Math.sin(f) + G[11] * uzr; bz = (isL ? 1 : -1) * ramp * G[6] * Math.sin(f + G[7]) - 0.5 * G[11] * ux; }
+    if (nm === 'thigh') { bx = -ramp * G[1] * Math.sin(f) + G[11] * uzr; bz = (isL ? 1 : -1) * ramp * G[6] * Math.sin(f + G[7]) - 0.5 * G[11] * uxr; }
     else if (nm === 'calf') bx = G[13] + ramp * G[2] * Math.max(0, Math.cos(f + G[3]));
     else if (nm === 'foot') bx = ramp * G[4] * Math.sin(f + G[5]) + G[9] * uzr + G[10] * wx;
-    else if (k === 'torso') { bx = G[8] - 0.3 * uzr; bz = 0.3 * ux; }
+    else if (k === 'torso') { bx = G[8] - 0.3 * uzr; bz = 0.3 * uxr; }
     else if (nm === 'uarm') bx = ramp * G[12] * Math.sin(f);
     else if (nm === 'farm') bx = -0.25;
     if (ch.sw && isL === ch.sw.isL) {       // swing leg of a recovery step
@@ -314,7 +315,7 @@ function think(ch, t) {
 
 function judge(ch, t) {
   const pb = ch.segs.pelvis.body, hb = ch.segs.head.body;
-  if (ch.dead) return;
+  if (ch.dead || ch.gu) return;
   ch.d = pb.position.z - ch.z0; ch.dx = Math.abs(pb.position.x - ch.x0); ch.upT = t;
   qp.set(pb.quaternion.x, pb.quaternion.y, pb.quaternion.z, pb.quaternion.w).multiply(ch.segs.pelvis.restInv);
   const upY = _v.set(0, 1, 0).applyQuaternion(qp).y;
@@ -351,7 +352,7 @@ function init() {
     if (mode === 'play') {
       if (e.code === 'Digit1') throwProp('ball'); if (e.code === 'Digit2') throwProp('box'); if (e.code === 'Digit3') throwProp('crate');
       if (e.code === 'BracketLeft') nudgeSpeed(-1); if (e.code === 'BracketRight') nudgeSpeed(1);
-      if (e.code === 'KeyR') resetPlay(); if (e.code === 'KeyX') setReact(live[0], null);
+      if (e.code === 'KeyR') resetPlay(); if (e.code === 'KeyU') { const c = live[0]; if (c.dead) reviveAndGetUp(c); } if (e.code === 'KeyX') setReact(live[0], null);
       if (e.code === 'KeyM') { muted = !muted; flash(muted ? 'muted' : 'sound on'); }
     }
   });
@@ -483,6 +484,7 @@ function step() {
     if (ch.shoveT > 0) { _F.set(0, 0, ch.shoveJ / SHOVE_DUR); ch.segs.torso.body.applyForce(_F, _R); ch.shoveT -= DT; }   // push on the chest
   }
   if (drag) applyDrag();
+  if (mode === 'play') live.forEach(getupTick);
   world.step(DT); t += DT; stepN++;
   if (mode !== 'play' && (t >= tEnd() || chars.every((c) => c.dead && t - c.deadAt > 1))) evolve();
 }
@@ -508,20 +510,23 @@ function drawHud(leader) {
 // ================= PLAYROOM =================
 // ---------- reactions: muscle overlays on top of the balance controller ----------
 // name: [duration s (0 = until cancelled), muscle strength, keeps recovery-stepping, what follows]
-const RX = { drunk: [14, 1, true], wave: [4, 1, true], flinch: [0.9, 1, true], brace: [0, 1, true],
+const RX = { drunk: [14, 1, true], wave: [4, 1, true], flinch: [0.9, 1, true], clutch: [2.4, 1, true], brace: [0, 1, true],
   taser: [2.5, 0.8, false, 'limp'], writhe: [8, 0.45, false, 'limp'], limp: [0, 0.08, false] };
-function setReact(ch, name) {
+function setReact(ch, name, part) {
   const d = RX[name];
   if (!d) { ch.rx = null; ch.str = 1; return; }
-  ch.rx = { name, t0: t, dur: d[0], step: d[2], then: d[3], seed: Math.random() * 100, next: t + 0.4 };
+  ch.rx = { name, t0: t, dur: d[0], step: d[2], then: d[3], part, seed: Math.random() * 100, next: t + 0.4 };
   ch.str = d[1];
 }
 const thinks = (ch) => (ch.rx ? ch.rx.name === 'writhe' || (!ch.dead && ch.rx.name !== 'limp') : !ch.dead);
-const hitReact = (ch) => { if (!ch.dead && !ch.rx) setReact(ch, 'flinch'); };
-function damage(ch, amt) { ch.hp -= amt; if (ch.hp <= 0 && !ch.dead) { ch.dead = true; ch.deadAt = t; ch.rx = null; ch.str = 1; } }
+const hitReact = (ch, part) => { if (ch.dead || (ch.rx && ch.rx.name !== 'brace')) return; if (part) setReact(ch, 'clutch', part); else if (!ch.rx) setReact(ch, 'flinch'); };
+function damage(ch, amt, part) {     // GTA V: a headshot drops you instantly; any other fatal hit leaves you writhing and clutching the wound before you go still
+  ch.hp -= amt;
+  if (ch.hp <= 0 && !ch.dead) { ch.dead = true; ch.deadAt = t; ch.sw = null; setReact(ch, part === 'head' ? 'limp' : 'writhe'); }
+}
 function rxTick(ch, pb, tilt) {          // expiry, auto-brace when falling, drunk shoves
   const r = ch.rx;
-  if (!r) { if (tilt > 0.5) setReact(ch, 'brace'); return; }
+  if (!r) { if (tilt > 0.5 && !ch.gu) setReact(ch, 'brace'); return; }
   if (r.dur && t - r.t0 > r.dur) setReact(ch, r.then);
   else if (r.name === 'brace' && tilt < 0.25) setReact(ch, null);
   else if (r.name === 'drunk' && t > r.next) {
@@ -548,6 +553,18 @@ function rxJoint(ch, k, nm, isL, bx, bz, G, uz) {   // returns the reaction's ta
       else if (k === 'torso') bx += 0.3; else if (nm === 'head') bx += 0.35;
       else if (nm === 'thigh') bx -= 0.25; else if (nm === 'calf') bx += 0.5; else if (nm === 'foot') bx -= 0.25;
       break;
+    case 'clutch': {                                         // hands go to the wound, body folds around it
+      const pt = r.part || 'torso', side = pt.endsWith('L') ? 1 : pt.endsWith('R') ? -1 : 0, ph = tt < 0.25 ? tt / 0.25 : 1;
+      if (pt === 'head') { if (nm === 'uarm') { bx = -1.6 * ph; bz = s * 0.35; } else if (nm === 'farm') bx = -2.1 * ph; else if (nm === 'head') bx += 0.35 * ph; else if (k === 'torso') bx += 0.25 * ph; }
+      else if (pt.startsWith('uarm') || pt.startsWith('farm') || pt.startsWith('hand')) {
+        if (nm === 'uarm') { if (s === side) { bx = -0.3; bz = s * 0.15; } else { bx = -0.9 * ph; bz = -s * 0.7 * ph; } } else if (nm === 'farm' && s !== side) bx = -1.6 * ph; else if (k === 'torso') bx += 0.3 * ph;
+      } else if (pt.startsWith('thigh') || pt.startsWith('calf') || pt.startsWith('foot')) {
+        if (nm === 'uarm') { bx = -0.6 * ph; bz = s * 0.1; } else if (nm === 'farm') bx = -0.8 * ph; else if (k === 'torso') bx += 0.55 * ph;
+        else if (s === side) { if (nm === 'thigh') bx -= 0.35 * ph; else if (nm === 'calf') bx += 0.9 * ph; }   // the hit leg is pulled up
+      } else {
+        if (nm === 'uarm') { bx = -0.75 * ph; bz = -s * 0.25 * ph; } else if (nm === 'farm') bx = -1.7 * ph; else if (k === 'torso') bx += 0.55 * ph; else if (nm === 'head') bx += 0.3 * ph;
+      }
+      break; }
     case 'brace': {
       const fwd = uz >= 0;
       if (nm === 'uarm') { bx = fwd ? -1.3 : 0.8; bz = s * 0.5; } else if (nm === 'farm') bx = fwd ? -0.3 : 0;
@@ -585,7 +602,7 @@ function legIK(ch, sw, ax, ay, az) {
 function stepTarget(ch, isL, st, F, tRem) {   // ankle position for the swing foot: foot centre on where the capture point will be at touchdown
   const sa = ankle(ch, isL ? 'R' : 'L'), sh = ch.segs[isL ? 'thighL' : 'thighR'], hip = sh.body.pointToWorldFrame(sh.pl);
   const px = sa.x + F.x * 0.07, pz = sa.z + F.z * 0.07;                           // pressure point: middle of the stance foot
-  const grow = Math.exp(STEP.W0 * STEP.pred * tRem) * STEP.gain;                   // xi - p grows exponentially while he is falling
+  const grow = Math.exp(STEP.W0 * STEP.pred * (tRem + STEP.lag)) * STEP.gain;                   // xi - p grows exponentially while he is falling
   let tx = px + (st.cx + st.vx / STEP.W0 - px) * grow - F.x * 0.07, tz = pz + (st.cz + st.vz / STEP.W0 - pz) * grow - F.z * 0.07;
   let dx = tx - sa.x, dz = tz - sa.z, d = Math.hypot(dx, dz);
   if (d < STEP.sep) { if (d < 1e-3) { dx = F.z * (isL ? 1 : -1); dz = -F.x * (isL ? 1 : -1); d = Math.hypot(dx, dz); } tx = sa.x + dx / d * STEP.sep; tz = sa.z + dz / d * STEP.sep; }
@@ -601,14 +618,18 @@ function stepPlan(ch, tt) {
   const st = { cx: 0, cz: 0, vx: 0, vz: 0 }; let M = 0;
   for (const s of Object.values(sg)) { const b = s.body, m = b.mass; M += m; st.cx += m * b.position.x; st.cz += m * b.position.z; st.vx += m * b.velocity.x; st.vz += m * b.velocity.z; }
   st.cx /= M; st.cz /= M; st.vx /= M; st.vz /= M;
+  const aL = ankle(ch, 'L'), aR = ankle(ch, 'R');
+  ch.ay = Math.min(ch.ay ?? 9, aL.y, aR.y);                                     // ankle height when a foot is on the floor
+  const fL = aL.x * F.x + aL.z * F.z, lL = aL.x * Lx + aL.z * Lz, fR = aR.x * F.x + aR.z * F.z, lR = aR.x * Lx + aR.z * Lz;
+  const xf = (st.cx + st.vx / STEP.W0) * F.x + (st.cz + st.vz / STEP.W0) * F.z, xl = (st.cx + st.vx / STEP.W0) * Lx + (st.cz + st.vz / STEP.W0) * Lz;
+  // where the capture point is relative to the middle of the feet that are carrying him (one foot while the other swings)
+  const sf = ch.sw ? (ch.sw.isL ? fR : fL) : (fL + fR) / 2, sl = ch.sw ? (ch.sw.isL ? lR : lL) : (lL + lR) / 2;
+  ch.eF = xf - (sf + 0.07); ch.eL = xl - sl;
   if (!ch.sw) {
     if (tt < ch.stepCool) return;
-    const aL = ankle(ch, 'L'), aR = ankle(ch, 'R');
-    ch.ay = Math.min(ch.ay ?? 9, aL.y, aR.y);                                   // ankle height when a foot is on the floor
     if (!onGround(sg.footL.body) || !onGround(sg.footR.body)) return;          // both feet down before a new step
-    const fL = aL.x * F.x + aL.z * F.z, lL = aL.x * Lx + aL.z * Lz, fR = aR.x * F.x + aR.z * F.z, lR = aR.x * Lx + aR.z * Lz, m = STEP.margin;
+    const m = STEP.margin;
     const f0 = Math.min(fL, fR) - 0.05 + m, f1 = Math.max(fL, fR) + 0.19 - m, l0 = Math.min(lL, lR) - 0.055 + m, l1 = Math.max(lL, lR) + 0.055 - m;
-    const xf = (st.cx + st.vx / STEP.W0) * F.x + (st.cz + st.vz / STEP.W0) * F.z, xl = (st.cx + st.vx / STEP.W0) * Lx + (st.cz + st.vz / STEP.W0) * Lz;
     const ef = xf < f0 ? xf - f0 : xf > f1 ? xf - f1 : 0, el = xl < l0 ? xl - l0 : xl > l1 ? xl - l1 : 0;
     if (Math.hypot(ef, el) < 0.005) return;                                     // capture point inside the feet: just stand
     const [tLx, tLz] = stepTarget(ch, true, st, F, STEP.T), [tRx, tRz] = stepTarget(ch, false, st, F, STEP.T);
@@ -691,7 +712,11 @@ function fireAt(h) {
   if (!h) return;
   const sp = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffc060 })); sp.position.copy(end); addFx(sp, 110);
   impulseAt(h, Math.min(45, 8 + 3 * h.body.mass));
-  if (h.body.ch) { damage(h.body.ch, h.body === h.body.ch.segs.head.body ? 30 : 12); hitReact(h.body.ch); }
+  const c = h.body.ch;
+  if (c) {
+    const part = Object.keys(c.segs).find((k) => c.segs[k].body === h.body);
+    damage(c, part === 'head' ? 100 : /^(torso|pelvis)/.test(part) ? 34 : 18, part); hitReact(c, part);
+  }
 }
 function throwProp(kind) {
   const sp = PROPS[kind], d = ray.ray.direction, o = ray.ray.origin, h = pick(), T = (h ? h.t : 6) / sp.v;   // aim so gravity drop is cancelled
@@ -747,12 +772,52 @@ function syncPlay() {                     // per frame: prop meshes, drag line, 
   for (let i = fxs.length - 1; i >= 0; i--) if (fxs[i].until < now) { scene.remove(fxs[i].obj); fxs[i].obj.geometry.dispose(); fxs.splice(i, 1); }
 }
 
+// ---------- getting back up ----------
+// Like GTA V: once the ragdoll has come to rest, the physics hands over to a get-up animation. Here the animation is procedural: the whole
+// body is blended from its lying pose, through a crouch, to the standing pose (turning to face forward again), then the balance
+// controller takes over again.
+const GU = { wait: 1.0, up: 1.9 };
+const _gq = new Q(), _gv = new V(), _gy = new Q();
+const ease = (x) => x * x * (3 - 2 * x);
+function startGetUp(ch) {
+  const pb = ch.segs.pelvis.body;
+  qp.set(pb.quaternion.x, pb.quaternion.y, pb.quaternion.z, pb.quaternion.w).multiply(ch.segs.pelvis.restInv);
+  // the balance controller works in world axes (he always faces +Z), so he stands up facing +Z
+  ch.gu = { t0: t, yaw: 0, px: pb.position.x, pz: pb.position.z,
+    from: Object.values(ch.segs).map((s) => ({ p: new V(s.body.position.x, s.body.position.y, s.body.position.z), q: new Q(s.body.quaternion.x, s.body.quaternion.y, s.body.quaternion.z, s.body.quaternion.w) })) };
+  ch.dead = false; ch.rx = null; ch.str = 0.5; ch.sw = null;
+}
+function getupTick(ch) {
+  const pb = ch.segs.pelvis.body;
+  if (!ch.gu) {
+    if (!ch.dead || ch.hp <= 0 || (ch.rx && (ch.rx.name === 'limp' || ch.rx.name === 'writhe' || ch.rx.name === 'taser'))) { ch.still = 0; return; }
+    ch.still = pb.velocity.length() < 0.6 ? (ch.still || 0) + DT : 0;
+    if (ch.still > GU.wait) startGetUp(ch);
+    return;
+  }
+  const g = ch.gu, k = Math.min(1, (t - g.t0) / GU.up), e = ease(k);
+  const yq = _gy.setFromAxisAngle(_gv.set(0, 1, 0), g.yaw), p0 = ch.segs.pelvis.rc;
+  const crouch = Math.sin(Math.PI * k) * 0.12;            // dips a little on the way up (pushing off the floor)
+  Object.values(ch.segs).forEach((s, i) => {
+    const f = g.from[i], bd = s.body;
+    _gv.set(s.rc.x - p0.x, s.rc.y + 0.01 - crouch * (s.rc.y > 0.5 ? 1 : 0), s.rc.z - p0.z).applyQuaternion(yq);
+    _gv.x += g.px; _gv.z += g.pz;
+    _gq.set(s.restQ.x, s.restQ.y, s.restQ.z, s.restQ.w); _gq.premultiply(yq);
+    const q = f.q.clone().slerp(_gq, e), pp = f.p.clone().lerp(_gv, e);
+    bd.position.set(pp.x, pp.y, pp.z); bd.quaternion.set(q.x, q.y, q.z, q.w);
+    bd.velocity.setZero(); bd.angularVelocity.setZero();
+  });
+  ch.str = 0.5 + 0.5 * e;
+  if (k >= 1) { ch.gu = null; ch.str = 1; ch.still = 0; ch.ay = undefined; ch.sw = null; ch.stepCool = 0; for (const j of ch.joints) { j.ax = 0; j.az = 0; } }
+}
+function reviveAndGetUp(ch) { if (ch.gu) return; if (ch.hp <= 0) ch.hp = 60; ch.dead = true; ch.rx = null; ch.still = GU.wait; }
+
 // ---------- playroom UI ----------
 const SPEEDS = [1 / 16, 1 / 8, 1 / 4, 1 / 2, 1, 2, 4];
 const fmtSpeed = () => (speed < 1 ? '1/' + Math.round(1 / speed) : speed) + 'x';
 function setSpeed(v) { speed = v; flash('speed ' + fmtSpeed()); }
 function nudgeSpeed(d) { const i = SPEEDS.reduce((b, s, k) => (Math.abs(Math.log(s / speed)) < Math.abs(Math.log(SPEEDS[b] / speed)) ? k : b), 0); setSpeed(SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, i + d))]); }
-function resetPlay() { const c = chars[0]; drag = null; resetChar(c, playBrain, -laneX(0)); }
+function resetPlay() { const c = chars[0]; drag = null; c.gu = null; c.still = 0; resetChar(c, playBrain, -laneX(0)); }
 function makePlayBrain() {
   const b = new Brain(); b.w.fill(0);
   GENES.forEach((g, i) => (b.g[i] = PLAY_GENES[i] ?? g[1]));
@@ -763,19 +828,20 @@ function buildPlayUI() {
   $('playui').innerHTML =
     `<div class="row" id="rx">${['balance', ...Object.keys(RX)].map((n) => btn('r', n)).join('')}</div>` +
     `<div class="row" id="pp">${['ball', 'box', 'crate'].map((n) => btn('p', n)).join('')}${btn('p', 'clear')}</div>` +
-    `<div class="row" id="sm">${btn('v', 0.0625, '1/16')}${btn('v', 0.25, '1/4')}${btn('v', 1, '1x')}<button id="fire" title="clicks shoot (or hold shift)">fire</button><button id="rst" title="R">reset</button></div>`;
+    `<div class="row" id="sm">${btn('v', 0.0625, '1/16')}${btn('v', 0.25, '1/4')}${btn('v', 1, '1x')}<button id="fire" title="clicks shoot (or hold shift)">fire</button><button id="up" title="U">get up</button><button id="rst" title="R">reset</button></div>`;
   $('rx').onclick = (e) => { if (e.target.dataset.r) setReact(live[0], e.target.dataset.r); };
   $('pp').onclick = (e) => { const k = e.target.dataset.p; if (k === 'clear') clearProps(); else if (k) throwProp(k); };
   $('sm').onclick = (e) => { if (e.target.dataset.v) setSpeed(+e.target.dataset.v); };
   $('fire').onclick = () => { fire = !fire; $('fire').style.borderColor = fire ? '#f96' : ''; };
   $('rst').onclick = resetPlay;
+  $('up').onclick = () => { const c = live[0]; if (c.dead || c.hp <= 0) reviveAndGetUp(c); };
 }
 const hintText = () => (mode === 'play'
-  ? 'click poke · drag pull · shift+click shoot · 1/2/3 throw · [ ] slow-mo · space pause · R reset · X stop · M mute · H hide · C freecam · right-drag orbit'
+  ? 'click poke · drag pull · shift+click shoot · 1/2/3 throw · [ ] slow-mo · space pause · R reset · U get up · X stop · M mute · H hide · C freecam · right-drag orbit'
   : 'C freecam · H hide ui · space pause · P proxies · B mode · G shove');
 function playHud() {
   const c = live[0];
-  return `<div>${c.dead ? 'down' : c.rx ? c.rx.name : c.sw ? 'stepping' : 'standing'} · props ${props.length}</div>`;
+  return `<div>${c.gu ? 'getting up' : c.dead ? 'down' : c.rx ? c.rx.name : c.sw ? 'stepping' : 'standing'} · props ${props.length}</div>`;
 }
 
 // ---------- main loop ----------
